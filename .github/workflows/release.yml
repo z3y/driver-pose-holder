@@ -1,0 +1,136 @@
+name: Release
+
+# Manual only: Actions tab -> Release -> Run workflow.
+# The version comes from Cargo.toml. Pick a bump to have the workflow bump it, commit it, and release that.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump before releasing ("none" releases the version already in Cargo.toml)
+        type: choice
+        default: none
+        options: [none, patch, minor, major]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: v
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"([^"]+)"/\1/')
+
+          if [[ "$BUMP" != "none" ]]; then
+            IFS=. read -r major minor patch <<< "$version"
+            case "$BUMP" in
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              patch) patch=$((patch + 1)) ;;
+            esac
+            version="$major.$minor.$patch"
+            sed -i -E "0,/^version *= *\"[^\"]+\"/s//version = \"$version\"/" Cargo.toml
+            cargo metadata --offline --format-version 1 > /dev/null   # refresh Cargo.lock
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "Bump version to $version"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "::error::Tag v$version already exists. Bump the version in Cargo.toml or pick a bump."
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: win64
+            built: driver_pose_holder.dll
+            dest: driver_pose_holder.dll
+          - os: ubuntu-22.04 # older glibc so the .so loads on more distros
+            target: x86_64-unknown-linux-gnu
+            platform: linux64
+            built: libdriver_pose_holder.so
+            dest: driver_pose_holder.so
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          out=dist/pose_holder
+          mkdir -p "$out/bin/${{ matrix.platform }}"
+          cp driver.vrdrivermanifest "$out/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.built }}" "$out/bin/${{ matrix.platform }}/${{ matrix.dest }}"
+          cd dist
+          zip_name="pose_holder-${{ matrix.platform }}.zip"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            7z a -tzip "$zip_name" pose_holder
+          else
+            zip -r "$zip_name" pose_holder
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pose_holder-${{ matrix.platform }}
+          path: dist/pose_holder-${{ matrix.platform }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" artifacts/*.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "${{ needs.version.outputs.sha }}" \
+            --title "v$VERSION" \
+            --generate-notes
