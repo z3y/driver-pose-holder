@@ -185,6 +185,62 @@ unsafe fn write_slot(slot: *mut usize, value: usize) -> bool {
     true
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn write_slot(slot: *mut usize, value: usize) -> bool {
+    unsafe extern "C" {
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn sysconf(name: i32) -> std::ffi::c_long;
+    }
+    const PROT_READ: i32 = 0x1;
+    const PROT_WRITE: i32 = 0x2;
+    const SC_PAGESIZE: i32 = 30;
+
+    let page = match sysconf(SC_PAGESIZE) {
+        n if n > 0 => n as usize,
+        _ => 4096,
+    };
+    let addr = slot as usize;
+    let start = addr & !(page - 1);
+    let end = (addr + size_of::<usize>() + page - 1) & !(page - 1);
+    let len = end - start;
+
+    let old = current_protection(addr).unwrap_or(PROT_READ);
+
+    if mprotect(start as *mut c_void, len, old | PROT_READ | PROT_WRITE) != 0 {
+        return false;
+    }
+    ptr::write_volatile(slot, value);
+    mprotect(start as *mut c_void, len, old);
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn current_protection(addr: usize) -> Option<i32> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let perms = parts.next()?.as_bytes();
+        let (lo, hi) = range.split_once('-')?;
+        let lo = usize::from_str_radix(lo, 16).ok()?;
+        let hi = usize::from_str_radix(hi, 16).ok()?;
+        if addr >= lo && addr < hi && perms.len() >= 3 {
+            let mut prot = 0;
+            if perms[0] == b'r' {
+                prot |= 0x1;
+            }
+            if perms[1] == b'w' {
+                prot |= 0x2;
+            }
+            if perms[2] == b'x' {
+                prot |= 0x4;
+            }
+            return Some(prot);
+        }
+    }
+    None
+}
+
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static PATCHED_SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -216,7 +272,7 @@ unsafe fn install_hook(ctx: *mut DriverContext) {
         PATCHED_SLOT.store(slot as usize, Ordering::Release);
         log(c"hooked TrackedDevicePoseUpdated");
     } else {
-        log(c"VirtualProtect failed to patch vtable");
+        log(c"failed to patch vtable (memory protection change refused)");
     }
 }
 
@@ -240,6 +296,9 @@ struct DriverPose {
     should_apply_head_model: bool,
     device_is_connected: bool,
 }
+
+const _: () = assert!(size_of::<DriverPose>() == 280);
+const _: () = assert!(size_of::<PropertyRead>() == 32);
 
 const MAX_DEVICES: usize = 64;
 
