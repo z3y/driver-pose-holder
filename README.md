@@ -4,6 +4,8 @@ A small SteamVR driver that freezes your controllers at their last valid pose wh
 
 Only tested on a Quest 3 with Steam Link.
 
+Example: https://x.com/z3y00/status/2121384801005674828
+
 ## Why this exists
 
 Quest currently has a bug where the controllers go idle too fast. They report lost tracking and fall asleep much sooner than they should, SteamVR marks them as sleeping, and games respond by moving your  hands down or away. On top of that the next pose reported to be valid is still invalid, which results in hands snapping weirdly back in place once they gain back tracking.
